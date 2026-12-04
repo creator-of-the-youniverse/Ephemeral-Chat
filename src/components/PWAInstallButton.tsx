@@ -21,8 +21,25 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   const iosModalRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // If already running as an installed PWA, hide
-  if (isInstalled) {
+  // Keyboard trap and Escape for iOS guide modal (must run before any early return)
+  useEffect(() => {
+    if (!showIOSGuide) return;
+
+    closeBtnRef.current?.focus();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowIOSGuide(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showIOSGuide]);
+
+  // If already running as an installed PWA, or cannot directly install, hide
+  if (isInstalled || (!isInstallable && !isIOS)) {
     return null;
   }
 
@@ -48,23 +65,6 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
     announce(instructions, 'polite');
     speakVoicePrompt(instructions, { force: true });
   };
-
-  // Keyboard trap and Escape for iOS guide modal
-  useEffect(() => {
-    if (!showIOSGuide) return;
-
-    closeBtnRef.current?.focus();
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setShowIOSGuide(false);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showIOSGuide]);
 
   if (variant === 'menuitem') {
     return (
@@ -189,17 +189,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           <Download className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" aria-hidden="true" />
           <span className="hidden sm:inline">Install PWA</span>
         </button>
-      ) : (
-        <button
-          onClick={handleInstallClick}
-          className="h-9 sm:h-auto px-2.5 py-1.5 sm:px-3 sm:py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 border border-zinc-800 text-xs font-medium transition cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none flex items-center gap-1.5"
-          title="Install PrivaChat as PWA (Shortcut: Alt+I)"
-          aria-label="Install PrivaChat App. Keyboard shortcut: Alt plus I."
-        >
-          <Download className="w-3.5 h-3.5 text-zinc-400 flex-shrink-0" aria-hidden="true" />
-          <span className="hidden sm:inline">Install App</span>
-        </button>
-      )}
+      ) : null}
 
       {showIOSGuide && (
         <div

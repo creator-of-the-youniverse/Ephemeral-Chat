@@ -19,10 +19,36 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <script>
+      // Capture beforeinstallprompt immediately so it is never missed before React mounts
+      try {
+        window.__deferredInstallPrompt = null;
+        window.addEventListener('beforeinstallprompt', function(e) {
+          e.preventDefault();
+          window.__deferredInstallPrompt = e;
+          if (typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('privachat:install-prompt-ready'));
+          }
+        });
+        window.addEventListener('appinstalled', function() {
+          window.__deferredInstallPrompt = null;
+          if (typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('privachat:app-installed'));
+          }
+        });
+        // Strip temporary cache-busting reset param after ErrorBoundary recovery
+        if (window.location.search && window.location.search.indexOf('r=') !== -1 && window.history && window.history.replaceState) {
+          var cleanParams = new URLSearchParams(window.location.search);
+          cleanParams.delete('r');
+          var nextSearch = cleanParams.toString();
+          window.history.replaceState({}, '', window.location.pathname + (nextSearch ? '?' + nextSearch : '') + window.location.hash);
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-emerald-500 selection:text-white">
     <div id="root">
-      <div style="min-height: 100dvh; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; background-color: #09090b; color: #f4f4f5; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; text-align: center; padding: 1.5rem;">
+      <div class="privachat-splash-loader" style="min-height: 100dvh; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; background-color: #09090b; color: #f4f4f5; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; text-align: center; padding: 1.5rem;">
         <div style="width: 56px; height: 56px; border-radius: 20px; background-color: #18181b; border: 1px solid #27272a; display: flex; align-items: center; justify-content: center; margin-bottom: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.5);">
           <svg style="width: 28px; height: 28px; color: #34d399;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 21h18M5 21V7a2 2 0 012-2h10a2 2 0 012 2v14M9 13v.01" />
@@ -36,6 +62,36 @@
         @keyframes spin { to { transform: rotate(360deg); } }
       </style>
     </div>
+    <script>
+      // Standalone app boot recovery: If standalone mode stalls on cold start, clear stale caches and reload once
+      try {
+        var isStandalone = (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+        if (isStandalone) {
+          setTimeout(function() {
+            try {
+              var root = document.getElementById('root');
+              if (root && root.querySelector('.privachat-splash-loader')) {
+                var count = parseInt(sessionStorage.getItem('pwa_boot_retries') || '0', 10);
+                if (count < 1) {
+                  sessionStorage.setItem('pwa_boot_retries', String(count + 1));
+                  if ('caches' in window && window.caches) {
+                    window.caches.keys().then(function(keys) {
+                      return Promise.all(keys.map(function(k) { return window.caches.delete(k); }));
+                    }).finally(function() {
+                      window.location.replace('/?r=' + Date.now());
+                    });
+                  } else {
+                    window.location.reload();
+                  }
+                }
+              } else {
+                sessionStorage.removeItem('pwa_boot_retries');
+              }
+            } catch (e) {}
+          }, 3500);
+        }
+      } catch (e) {}
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

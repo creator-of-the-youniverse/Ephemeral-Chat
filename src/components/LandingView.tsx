@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { DoorClosed, Shield, User, ArrowRight, Key, MessageSquare, Eye } from 'lucide-react';
 import { announce } from '../lib/announcer';
-import { PWAInstallPromptBox } from './PWAInstallPromptBox';
 
 interface LandingViewProps {
   onCreateRoom: (hostName: string, draftMessage?: string) => Promise<string>;
@@ -119,11 +118,6 @@ export const LandingView: React.FC<LandingViewProps> = ({ onCreateRoom, isLoadin
             <p className="text-[11px] text-zinc-500 text-center">
               Press <kbd className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300 font-mono text-[10px]">Alt+A</kbd> anytime for the full accessibility guide, voice controls, and keyboard shortcuts.
             </p>
-          </div>
-
-          {/* In-App Install Prompt Box */}
-          <div className="pt-2">
-            <PWAInstallPromptBox variant="card" />
           </div>
         </div>
       ) : (

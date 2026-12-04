@@ -120,22 +120,30 @@ export function setupGlobalButtonHaptics(): void {
   if (typeof window === 'undefined' || isListenerAttached) return;
   isListenerAttached = true;
 
-  window.addEventListener(
-    'click',
-    (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
+  try {
+    window.addEventListener(
+      'click',
+      (e: MouseEvent) => {
+        try {
+          const target = e.target as HTMLElement | null;
+          if (!target || typeof target.closest !== 'function') return;
 
-      const interactive = target.closest<HTMLElement>(
-        'button, [role="button"], [role="switch"], [role="menuitem"], [role="menuitemradio"], input[type="submit"]'
-      );
+          const interactive = target.closest<HTMLElement>(
+            'button, [role="button"], [role="switch"], [role="menuitem"], [role="menuitemradio"], input[type="submit"]'
+          );
 
-      if (interactive && !interactive.hasAttribute('disabled')) {
-        hapticTap();
-      }
-    },
-    { capture: true, passive: true }
-  );
+          if (interactive && !interactive.hasAttribute('disabled')) {
+            hapticTap();
+          }
+        } catch {
+          // ignore
+        }
+      },
+      { capture: true, passive: true }
+    );
+  } catch {
+    // ignore
+  }
 }
 
 // Automatically initialize global listener

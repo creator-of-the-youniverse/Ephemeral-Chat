@@ -15,7 +15,6 @@ import {
   BatteryLow,
 } from 'lucide-react';
 import { RoomData, ConnectionState } from '../types';
-import { PWAInstallButton } from './PWAInstallButton';
 import { useBattery, simulateBatteryLevel } from '../hooks/useBattery';
 
 interface HeaderProps {
@@ -325,10 +324,6 @@ export const Header: React.FC<HeaderProps> = ({
                         {battery.isLow ? 'Reset Battery Status' : 'Test Low Battery Warning (<20%)'}
                       </button>
                     </div>
-
-                    <div className="pt-1 border-t border-zinc-800">
-                      <PWAInstallButton variant="menuitem" onItemClick={() => setIsMoreOpen(false)} />
-                    </div>
                   </div>
                 </>
               )}
@@ -510,8 +505,6 @@ export const Header: React.FC<HeaderProps> = ({
             <Eye className="w-4 h-4 text-emerald-400 flex-shrink-0" aria-hidden="true" />
             <span>Accessibility (Alt+A)</span>
           </button>
-
-          <PWAInstallButton />
 
           {/* Privacy Screen Lock Button */}
           {onToggleLock && (

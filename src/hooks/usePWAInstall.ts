@@ -1,111 +1,201 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { announce } from '../lib/announcer';
 import { speakVoicePrompt } from '../lib/speech';
 import { playInstallPromptChime, playInstallSuccess } from '../lib/sound';
 
-interface BeforeInstallPromptEvent extends Event {
+export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
-  const hasAnnouncedPromptRef = useRef(false);
+declare global {
+  interface Window {
+    __deferredInstallPrompt?: BeforeInstallPromptEvent | null;
+  }
+}
 
-  useEffect(() => {
-    // Detect standalone mode (already installed)
-    const isStandalone =
-      typeof window !== 'undefined' &&
-      (window.matchMedia('(display-mode: standalone)').matches ||
-        (window.navigator as unknown as { standalone?: boolean }).standalone === true);
-    setIsInstalled(isStandalone);
+export function checkIsStandalone(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const matchesStandalone =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(display-mode: standalone)').matches;
+    const iosStandalone =
+      typeof window.navigator !== 'undefined' &&
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    const androidReferrer =
+      typeof document !== 'undefined' &&
+      typeof document.referrer === 'string' &&
+      document.referrer.includes('android-app://');
+    return matchesStandalone || iosStandalone || androidReferrer;
+  } catch {
+    return false;
+  }
+}
 
-    // Detect iOS devices
-    const userAgent = typeof window !== 'undefined' ? window.navigator.userAgent.toLowerCase() : '';
-    const isIOSDevice = /iphone|ipad|ipod/.test(userAgent);
-    setIsIOS(isIOSDevice);
+function detectIOS(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const userAgent = (window.navigator?.userAgent || '').toLowerCase();
+    return /iphone|ipad|ipod/.test(userAgent);
+  } catch {
+    return false;
+  }
+}
+
+// Shared module-level store so all components stay in sync and capture early events
+let sharedPrompt: BeforeInstallPromptEvent | null =
+  typeof window !== 'undefined' && window.__deferredInstallPrompt
+    ? window.__deferredInstallPrompt
+    : null;
+let sharedIsInstalled: boolean = checkIsStandalone();
+let hasAnnouncedPrompt = false;
+let listenersInitialized = false;
+const subscribers = new Set<() => void>();
+
+function notifySubscribers() {
+  subscribers.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+function announceInstallAvailableOnce() {
+  if (hasAnnouncedPrompt || checkIsStandalone()) return;
+  hasAnnouncedPrompt = true;
+  setTimeout(() => {
+    if (!sharedPrompt || sharedIsInstalled) return;
+    try {
+      playInstallPromptChime();
+      const message =
+        'PrivaChat is ready to install. Tap Install App or press Alt plus I to install it now.';
+      announce(message, 'polite');
+      speakVoicePrompt(message);
+    } catch {
+      // ignore audio/speech errors
+    }
+  }, 800);
+}
+
+function initGlobalListeners() {
+  if (listenersInitialized || typeof window === 'undefined') return;
+  listenersInitialized = true;
+
+  try {
+    // Sync any prompt captured in index.html before React loaded
+    if (window.__deferredInstallPrompt && !sharedIsInstalled) {
+      sharedPrompt = window.__deferredInstallPrompt;
+      announceInstallAvailableOnce();
+    }
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
+      if (checkIsStandalone()) return;
+      sharedPrompt = e as BeforeInstallPromptEvent;
+      window.__deferredInstallPrompt = sharedPrompt;
+      notifySubscribers();
+      announceInstallAvailableOnce();
+    };
 
-      // Trigger accessible voice prompt and chime once per session when app becomes installable
-      if (!hasAnnouncedPromptRef.current && !isStandalone) {
-        hasAnnouncedPromptRef.current = true;
-        setTimeout(() => {
-          playInstallPromptChime();
-          const message = 'PrivaChat is available to download to your home screen. Press Alt plus I or activate Install App.';
-          announce(message, 'polite');
-          speakVoicePrompt(message);
-        }, 1200);
+    const handleEarlyCaptured = () => {
+      if (checkIsStandalone()) return;
+      if (window.__deferredInstallPrompt) {
+        sharedPrompt = window.__deferredInstallPrompt;
+        notifySubscribers();
+        announceInstallAvailableOnce();
       }
     };
 
     const handleAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-      playInstallSuccess();
-      const message = 'PrivaChat was successfully installed to your home screen.';
-      announce(message, 'assertive');
-      speakVoicePrompt(message);
+      sharedIsInstalled = true;
+      sharedPrompt = null;
+      window.__deferredInstallPrompt = null;
+      notifySubscribers();
+      try {
+        playInstallSuccess();
+        const message = 'PrivaChat was successfully installed to your home screen.';
+        announce(message, 'assertive');
+        speakVoicePrompt(message);
+      } catch {
+        // ignore audio/speech errors
+      }
     };
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    window.addEventListener('privachat:install-prompt-ready', handleEarlyCaptured);
     window.addEventListener('appinstalled', handleAppInstalled);
+    window.addEventListener('privachat:app-installed', handleAppInstalled);
+  } catch (err) {
+    console.warn('PWA listener initialization notice:', err);
+  }
+}
+
+export function usePWAInstall() {
+  const [, forceUpdate] = useState(0);
+  const [isIOS] = useState<boolean>(() => detectIOS());
+
+  useEffect(() => {
+    initGlobalListeners();
+
+    const sync = () => forceUpdate((n) => n + 1);
+    subscribers.add(sync);
+
+    // Sync immediately in case state changed between render and effect
+    if (window.__deferredInstallPrompt && !sharedPrompt && !sharedIsInstalled) {
+      sharedPrompt = window.__deferredInstallPrompt;
+      sync();
+    }
 
     return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
+      subscribers.delete(sync);
     };
   }, []);
 
-  const install = useCallback(async () => {
-    if (!deferredPrompt) {
-      if (isIOS) {
-        return false;
-      }
-      if (isInstalled) {
-        const msg = 'PrivaChat is already installed and running as a standalone app.';
-        announce(msg, 'polite');
-        speakVoicePrompt(msg);
-        return false;
-      }
-      const msg = 'To install PrivaChat, use your browser menu or check your address bar for the install icon.';
-      announce(msg, 'polite');
-      speakVoicePrompt(msg);
+  const install = useCallback(async (): Promise<boolean> => {
+    const promptEvent = sharedPrompt || window.__deferredInstallPrompt || null;
+
+    if (!promptEvent) {
       return false;
     }
 
     try {
-      speakVoicePrompt('Opening device app install confirmation...');
-      await deferredPrompt.prompt();
-      const { outcome } = await deferredPrompt.userChoice;
+      // Trigger the browser's native install dialog immediately within the user gesture
+      await promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+
+      // Each BeforeInstallPromptEvent can only be prompted once
+      sharedPrompt = null;
+      window.__deferredInstallPrompt = null;
 
       if (outcome === 'accepted') {
-        setIsInstalled(true);
-        setDeferredPrompt(null);
+        sharedIsInstalled = true;
+        notifySubscribers();
         playInstallSuccess();
-        const successMsg = 'PrivaChat has been successfully installed. You can now open it directly from your device home screen.';
+        const successMsg =
+          'PrivaChat has been installed. You can now open it directly from your home screen.';
         announce(successMsg, 'assertive');
         speakVoicePrompt(successMsg);
         return true;
       } else {
-        const cancelMsg = 'App installation was cancelled. You can install anytime by pressing Alt plus I.';
-        announce(cancelMsg, 'polite');
-        speakVoicePrompt(cancelMsg);
+        notifySubscribers();
+        announce('Installation cancelled.', 'polite');
         return false;
       }
     } catch (err) {
       console.warn('PWA install error:', err);
+      sharedPrompt = null;
+      window.__deferredInstallPrompt = null;
+      notifySubscribers();
       return false;
     }
-  }, [deferredPrompt, isIOS, isInstalled]);
+  }, []);
 
   return {
-    isInstallable: !!deferredPrompt,
-    isInstalled,
+    isInstallable: !!sharedPrompt && !sharedIsInstalled,
+    isInstalled: sharedIsInstalled,
     isIOS,
     install,
   };

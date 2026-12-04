@@ -1,7 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { Message, RoomData, RoomStatus, ConnectionState, StoredSession } from '../types';
+import { Message, RoomData, RoomStatus, ConnectionState } from '../types';
 import { getDerivedRoomKey, encryptText, decryptText } from '../lib/crypto';
 import { announce } from '../lib/announcer';
+import {
+  PushAlertStatus,
+  getInitialPushStatus,
+  subscribeRoomToPush,
+  showLocalKnockNotification,
+} from '../lib/pushNotifications';
 import {
   playDoorKnock,
   playDoorOpen,
@@ -97,12 +103,16 @@ export function useEphemeralRoom() {
   const [peerTyping, setPeerTyping] = useState<boolean>(false);
   const [bothEndedNotice, setBothEndedNotice] = useState<boolean>(false);
   const [otherParticipantEndedNotice, setOtherParticipantEndedNotice] = useState<string | null>(null);
+  const [pushStatus, setPushStatus] = useState<PushAlertStatus>(() => getInitialPushStatus());
+  const [pushMode, setPushMode] = useState<'push' | 'local' | null>(null);
+  const [pushError, setPushError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
   const typingTimerRef = useRef<NodeJS.Timeout | null>(null);
   const isExplicitlyLeavingRef = useRef<boolean>(false);
   const roomKeyRef = useRef<CryptoKey | null>(null);
+  const destructedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (roomId) {
@@ -129,40 +139,14 @@ export function useEphemeralRoom() {
     return null;
   }, []);
 
-  // Save session to sessionStorage
-  const saveSession = useCallback((sess: StoredSession) => {
-    try {
-      sessionStorage.setItem(`ephemeral_room_${sess.roomId}`, JSON.stringify(sess));
-    } catch {
-      // ignore
-    }
+  // Clear server-side HttpOnly session cookie (bearer token lives strictly in memory)
+  const clearSession = useCallback(() => {
+    fetch('/api/rooms/clear-session', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'PrivaChat' },
+    }).catch(() => {});
   }, []);
-
-  // Load session from sessionStorage
-  const loadSession = useCallback((rId: string): StoredSession | null => {
-    try {
-      const raw = sessionStorage.getItem(`ephemeral_room_${rId}`);
-      if (raw) {
-        return JSON.parse(raw);
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  }, []);
-
-  // Clear session
-  const clearSession = useCallback((rId?: string) => {
-    try {
-      if (rId) {
-        sessionStorage.removeItem(`ephemeral_room_${rId}`);
-      } else if (roomId) {
-        sessionStorage.removeItem(`ephemeral_room_${roomId}`);
-      }
-    } catch {
-      // ignore
-    }
-  }, [roomId]);
 
   // Connect WebSocket
   const connectWebSocket = useCallback((targetRoomId: string, targetToken: string, targetRole: 'host' | 'guest') => {
@@ -213,6 +197,7 @@ export function useEphemeralRoom() {
               setGuestKnocked({ guestName: data.guestName });
               setStatus('GUEST_KNOCKED');
               setRoomData((prev) => (prev ? { ...prev, guestName: data.guestName, status: 'GUEST_KNOCKED' } : null));
+              showLocalKnockNotification(targetRoomId, data.guestName).catch(() => {});
             }
             break;
 
@@ -277,9 +262,12 @@ export function useEphemeralRoom() {
             break;
 
           case 'MESSAGE_DESTRUCTED':
-            playDestruct();
-            hapticDestruct();
-            announce('An ephemeral message has dissolved and vanished permanently.', 'polite');
+            if (data.messageId && !destructedIdsRef.current.has(data.messageId)) {
+              destructedIdsRef.current.add(data.messageId);
+              playDestruct();
+              hapticDestruct();
+              announce('An ephemeral message has dissolved and vanished permanently.', 'polite');
+            }
             setRoomData((prev) => {
               if (!prev) return null;
               return {
@@ -356,7 +344,7 @@ export function useEphemeralRoom() {
               'assertive'
             );
             isExplicitlyLeavingRef.current = true;
-            clearSession(targetRoomId);
+            clearSession();
             setBothEndedNotice(true);
             setStatus('DESTROYED');
             setRoomData(null);
@@ -403,12 +391,14 @@ export function useEphemeralRoom() {
       setConnectionState('disconnected');
       wsRef.current = null;
 
-      // Auto-reconnect if not intentionally destroyed or ended
-      if (!isExplicitlyLeavingRef.current && e.code !== 1000 && e.code !== 4004 && e.code !== 4001) {
+      // Auto-reconnect whenever not intentionally leaving and room still exists
+      // (Note: mobile browsers often emit code 1000 when suspending backgrounded PWAs)
+      if (!isExplicitlyLeavingRef.current && e.code !== 4004 && e.code !== 4003 && e.code !== 4001) {
         setConnectionState('reconnecting');
+        if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = setTimeout(() => {
           connectWebSocket(targetRoomId, targetToken, targetRole);
-        }, 2500);
+        }, 2000);
       }
     };
 
@@ -417,119 +407,223 @@ export function useEphemeralRoom() {
     };
   }, [clearSession]);
 
-  // Initial check on mount: check URL for existing room
-  useEffect(() => {
-    const urlRoomId = extractRoomIdFromUrl();
-    if (!urlRoomId) {
-      return;
-    }
+  // Hydrate an authenticated room (used by initial load, active-room resume, and notification click)
+  const hydrateAuthenticatedRoom = useCallback(
+    async (
+      targetRoomId: string,
+      targetToken: string,
+      targetRole: 'host' | 'guest',
+      serverRoom: RoomData,
+      updateUrl = false
+    ) => {
+      isExplicitlyLeavingRef.current = false;
+      const key = await getDerivedRoomKey(targetRoomId);
+      roomKeyRef.current = key;
+      const decryptedMessages = await Promise.all(
+        (serverRoom.messages || []).map((m: Message) => decryptSingleMessage(m, key))
+      );
 
-    setRoomId(urlRoomId);
+      setRoomId(targetRoomId);
+      setToken(targetToken);
+      setRole(targetRole);
+      setRoomData({ ...serverRoom, messages: decryptedMessages });
+      setStatus(serverRoom.status);
+      setError(null);
+      setBothEndedNotice(false);
 
-    // Check if session exists in sessionStorage (e.g. reload or existing participant)
-    const existingSession = loadSession(urlRoomId);
+      if (updateUrl && !window.location.pathname.includes(`/chat/${targetRoomId}`)) {
+        window.history.replaceState({}, '', `/chat/${targetRoomId}`);
+      }
 
-    if (existingSession && existingSession.token) {
-      setToken(existingSession.token);
-      setRole(existingSession.role);
+      if (serverRoom.status === 'GUEST_KNOCKED' && targetRole === 'host' && serverRoom.guestName) {
+        setGuestKnocked({ guestName: serverRoom.guestName });
+        playDoorKnock();
+        hapticKnock();
+        announce(
+          `Knock on the door! ${serverRoom.guestName} is waiting to enter your private chat.`,
+          'assertive'
+        );
+      } else {
+        setGuestKnocked(null);
+      }
 
-      // Verify token with server
-      fetch(`/api/rooms/${urlRoomId}`, {
-        headers: { Authorization: `Bearer ${existingSession.token}` },
-      })
-        .then((res) => parseJsonResponse(res, 'Session verification failed'))
-        .then(async (data) => {
-          if (data.exists && data.room) {
-            const key = await getDerivedRoomKey(urlRoomId);
-            roomKeyRef.current = key;
-            const decryptedMessages = await Promise.all(
-              data.room.messages.map((m: Message) => decryptSingleMessage(m, key))
-            );
-            setRoomData({ ...data.room, messages: decryptedMessages });
-            setStatus(data.room.status);
-            connectWebSocket(urlRoomId, existingSession.token, existingSession.role);
-          } else {
-            // Room expired or deleted
-            clearSession(urlRoomId);
-            setError(data.error || 'This private room no longer exists.');
-            setStatus('DESTROYED');
-          }
-        })
-        .catch((err) => {
-          if (err.message && (err.message.includes('no longer exists') || err.message.includes('closed'))) {
-            clearSession(urlRoomId);
-            setError(err.message);
-            setStatus('DESTROYED');
-          } else {
-            connectWebSocket(urlRoomId, existingSession.token, existingSession.role);
-          }
+      connectWebSocket(targetRoomId, targetToken, targetRole);
+    },
+    [connectWebSocket]
+  );
+
+  // Load a specific room by ID (authenticating via HttpOnly cookie if host/guest, else public guest view)
+  const loadRoomById = useCallback(
+    async (targetRoomId: string) => {
+      isExplicitlyLeavingRef.current = false;
+      setRoomId(targetRoomId);
+      setError(null);
+
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(targetRoomId)}`, {
+          credentials: 'include',
         });
+        const data = await parseJsonResponse(res, 'Room query failed');
+
+        if (!data.exists) {
+          setError(data.error || 'This private room no longer exists.');
+          setStatus('DESTROYED');
+          return;
+        }
+
+        // Server recognized our signed HttpOnly session cookie for this room!
+        if (data.room && data.role && data.token) {
+          await hydrateAuthenticatedRoom(targetRoomId, data.token, data.role, data.room, true);
+          return;
+        }
+
+        if (data.status === 'ENDED' || (data.hostEnded && data.guestEnded)) {
+          setError('This private room has been closed.');
+          setStatus('DESTROYED');
+          return;
+        }
+
+        // Arrived via invitation link as a new guest
+        setRole('guest');
+        setToken(null);
+        setStatus('WAITING_FOR_GUEST');
+        setRoomData({
+          id: targetRoomId,
+          role: 'guest',
+          hostName: data.hostName || 'Host',
+          status: data.status,
+          createdAt: Date.now(),
+          hostConnected: false,
+          guestConnected: false,
+          hostEnded: false,
+          guestEnded: false,
+          messages: [],
+          autoDestructSeconds: 0,
+        });
+      } catch (err: any) {
+        setError(err.message || 'Unable to reach the private room server.');
+        setStatus('DESTROYED');
+      }
+    },
+    [hydrateAuthenticatedRoom]
+  );
+
+  // Initial check on mount: restore room from URL or resume host's active room from HttpOnly cookie
+  useEffect(() => {
+    let cancelled = false;
+    const urlRoomId = extractRoomIdFromUrl();
+
+    if (urlRoomId) {
+      loadRoomById(urlRoomId);
     } else {
-      // Arrived via invitation link as guest
-      fetch(`/api/rooms/${urlRoomId}`)
-        .then((res) => parseJsonResponse(res, 'Room query failed'))
-        .then((data) => {
-          if (!data.exists) {
-            setError(data.error || 'This private room no longer exists.');
-            setStatus('DESTROYED');
-          } else if (data.status === 'ENDED' || (data.hostEnded && data.guestEnded)) {
-            setError('This private room has been closed.');
-            setStatus('DESTROYED');
-          } else {
-            setRole('guest');
-            setStatus('WAITING_FOR_GUEST');
-            setRoomData({
-              id: urlRoomId,
-              role: 'guest',
-              hostName: data.hostName || 'Host',
-              status: data.status,
-              createdAt: Date.now(),
-              hostConnected: false,
-              guestConnected: false,
-              hostEnded: false,
-              guestEnded: false,
-              messages: [],
-              autoDestructSeconds: 0,
-            });
+      // Reopened PWA at `/` (e.g., from Home Screen icon after leaving app):
+      // check if this host/guest still has an active room open on the server
+      fetch('/api/rooms/active', { credentials: 'include' })
+        .then((res) => parseJsonResponse(res, 'Session check failed'))
+        .then(async (data) => {
+          if (cancelled) return;
+          if (data.active && data.roomId && data.token && data.role && data.room) {
+            await hydrateAuthenticatedRoom(data.roomId, data.token, data.role, data.room, true);
           }
         })
-        .catch((err) => {
-          setError(err.message || 'Unable to reach the private room server.');
-          setStatus('DESTROYED');
+        .catch(() => {
+          // Stay cleanly on landing page if offline or no active room
         });
     }
 
     return () => {
+      cancelled = true;
+      isExplicitlyLeavingRef.current = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (wsRef.current) {
         wsRef.current.close(1000, 'Component unmounted');
       }
     };
-  }, [extractRoomIdFromUrl, loadSession, clearSession, connectWebSocket]);
+  }, [extractRoomIdFromUrl, loadRoomById, hydrateAuthenticatedRoom]);
 
-  // Periodic HTTP polling sync as fallback when WebSocket is disconnected or in background
+  // Handle Service Worker postMessage when host taps a push notification while app is open
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+
+    const handleServiceWorkerMessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (msg && msg.type === 'OPEN_ROOM_FROM_NOTIFICATION' && typeof msg.roomId === 'string' && msg.roomId) {
+        const targetRoomId = msg.roomId;
+        if (!window.location.pathname.includes(`/chat/${targetRoomId}`)) {
+          window.history.pushState({}, '', `/chat/${targetRoomId}`);
+        }
+        loadRoomById(targetRoomId);
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
+    };
+  }, [loadRoomById]);
+
+  // Silently re-attach push subscription if permission is already granted whenever host enters a room
+  useEffect(() => {
+    if (role !== 'host' || !roomId || !token) return;
+    if (status !== 'WAITING_FOR_GUEST' && status !== 'GUEST_KNOCKED') return;
+
+    let cancelled = false;
+    subscribeRoomToPush(roomId, token, false).then((result) => {
+      if (cancelled) return;
+      setPushStatus(result.status);
+      if (result.mode) setPushMode(result.mode);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [role, roomId, token, status]);
+
+  // Explicit user action: Enable background doorbell push notifications
+  const enableKnockNotifications = useCallback(async () => {
+    if (!roomId || !token || role !== 'host') return;
+    setPushStatus('enabling');
+    setPushError(null);
+
+    const result = await subscribeRoomToPush(roomId, token, true);
+    setPushStatus(result.status);
+    if (result.mode) setPushMode(result.mode);
+    if (result.error) setPushError(result.error);
+
+    if (result.status === 'enabled') {
+      announce(
+        'Doorbell alerts enabled! You can safely leave PrivaChat and tap the notification when your guest knocks.',
+        'polite'
+      );
+    } else if (result.error) {
+      announce(result.error, 'assertive');
+    }
+  }, [roomId, token, role]);
+
+  // Periodic HTTP polling fallback + immediate foreground resync on visibilitychange / focus / online
   useEffect(() => {
     if (!roomId || !token || !role || status === 'DESTROYED' || status === 'IDLE') {
       return;
     }
 
     let isPolling = false;
-    const syncRoom = async () => {
+    const syncRoom = async (force = false) => {
       if (isPolling) return;
-      // If WebSocket is open and active, skip polling
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      // Skip routine polling if WebSocket is open and not forced by foreground resume
+      if (!force && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         return;
       }
 
       isPolling = true;
       try {
-        const res = await fetch(`/api/rooms/${roomId}`, {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}`, {
+          credentials: 'include',
           headers: { Authorization: `Bearer ${token}` },
         });
         const data = await parseJsonResponse(res, 'Sync failed');
         if (!data.exists || !data.room) {
           isExplicitlyLeavingRef.current = true;
-          clearSession(roomId);
+          clearSession();
           setBothEndedNotice(true);
           setStatus('DESTROYED');
           setRoomData(null);
@@ -548,7 +642,9 @@ export function useEphemeralRoom() {
         if (data.room.status === 'GUEST_KNOCKED' && role === 'host' && data.room.guestName) {
           if (status !== 'GUEST_KNOCKED') {
             playDoorKnock();
+            hapticKnock();
             announce(`Knock on the door! ${data.room.guestName} wants to enter your private chat.`, 'assertive');
+            showLocalKnockNotification(roomId, data.room.guestName).catch(() => {});
           }
           setGuestKnocked({ guestName: data.room.guestName });
         } else if (data.room.status === 'ACTIVE') {
@@ -563,29 +659,104 @@ export function useEphemeralRoom() {
           playDestruct();
           announce('Both participants have left. Room destroyed.', 'assertive');
           isExplicitlyLeavingRef.current = true;
-          clearSession(roomId);
+          clearSession();
           setBothEndedNotice(true);
           setStatus('DESTROYED');
           setRoomData(null);
         }
       } catch {
-        // network hiccup, retry next tick
+        // network hiccup while waking from sleep; retry next tick without destroying room
       } finally {
         isPolling = false;
       }
     };
 
-    const interval = setInterval(syncRoom, 2500);
-    return () => clearInterval(interval);
-  }, [roomId, token, role, status, clearSession]);
+    const handleResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      isExplicitlyLeavingRef.current = false;
+      syncRoom(true);
+      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED || wsRef.current.readyState === WebSocket.CLOSING) {
+        connectWebSocket(roomId, token, role);
+      }
+    };
+
+    const interval = setInterval(() => syncRoom(false), 2500);
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('pageshow', handleResume);
+    window.addEventListener('online', handleResume);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('pageshow', handleResume);
+      window.removeEventListener('online', handleResume);
+    };
+  }, [roomId, token, role, status, clearSession, connectWebSocket]);
+
+  // Automatic client-side ephemeral lifespan enforcement:
+  // Schedules exact deletion from UI & state as soon as any message's expiresAt elapses
+  useEffect(() => {
+    if (!roomData || roomData.messages.length === 0) return;
+
+    const expiringMessages = roomData.messages.filter(
+      (m): m is Message & { expiresAt: number } => typeof m.expiresAt === 'number' && m.expiresAt > 0
+    );
+    if (expiringMessages.length === 0) return;
+
+    const now = Date.now();
+    const alreadyExpired = expiringMessages.filter((m) => m.expiresAt <= now);
+
+    const purgeExpired = () => {
+      const currentNow = Date.now();
+      let newlyRemoved = false;
+      setRoomData((prev) => {
+        if (!prev) return null;
+        const nextMessages = prev.messages.filter((m) => {
+          if (typeof m.expiresAt === 'number' && m.expiresAt <= currentNow) {
+            if (!destructedIdsRef.current.has(m.id)) {
+              destructedIdsRef.current.add(m.id);
+              newlyRemoved = true;
+            }
+            return false;
+          }
+          return true;
+        });
+        if (nextMessages.length === prev.messages.length) return prev;
+        return { ...prev, messages: nextMessages };
+      });
+      if (newlyRemoved) {
+        playDestruct();
+        hapticDestruct();
+        announce('An ephemeral message has dissolved and vanished permanently.', 'polite');
+      }
+    };
+
+    if (alreadyExpired.length > 0) {
+      purgeExpired();
+      return;
+    }
+
+    const nextExpiry = Math.min(...expiringMessages.map((m) => m.expiresAt));
+    const delayMs = Math.max(0, nextExpiry - now + 20);
+    const timer = setTimeout(purgeExpired, delayMs);
+
+    return () => clearTimeout(timer);
+  }, [roomData?.messages]);
 
   // Action: Create Room (Host)
   const createRoom = async (hostName: string) => {
     setError(null);
+    isExplicitlyLeavingRef.current = false;
     try {
       const res = await fetch('/api/rooms', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'PrivaChat',
+        },
         body: JSON.stringify({ hostName }),
       });
 
@@ -598,18 +769,12 @@ export function useEphemeralRoom() {
       setRole('host');
       setRoomData(data.room);
       setStatus('WAITING_FOR_GUEST');
+      setPushError(null);
 
       announce('Private room created. Share your private link to invite someone.', 'polite');
 
       // Update URL silently
       window.history.pushState({}, '', `/chat/${newRoomId}`);
-
-      saveSession({
-        roomId: newRoomId,
-        token: newHostToken,
-        role: 'host',
-        userName: hostName,
-      });
 
       connectWebSocket(newRoomId, newHostToken, 'host');
       return newRoomId;
@@ -624,11 +789,16 @@ export function useEphemeralRoom() {
     if (!roomId) return;
     setError(null);
     setKnockDeclined(false);
+    isExplicitlyLeavingRef.current = false;
 
     try {
-      const res = await fetch(`/api/rooms/${roomId}/knock`, {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/knock`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'PrivaChat',
+        },
         body: JSON.stringify({ guestName }),
       });
 
@@ -643,13 +813,6 @@ export function useEphemeralRoom() {
 
       playDoorKnock();
       announce('Knock sent. Waiting for the host to open the door.', 'polite');
-
-      saveSession({
-        roomId,
-        token: newGuestToken,
-        role: 'guest',
-        userName: guestName,
-      });
 
       connectWebSocket(roomId, newGuestToken, 'guest');
     } catch (err: any) {
@@ -715,12 +878,17 @@ export function useEphemeralRoom() {
       cipherText = text.trim();
     }
 
+    const resolvedLifespan =
+      autoDestructSeconds !== undefined
+        ? Math.max(0, Math.round(autoDestructSeconds))
+        : (roomData?.autoDestructSeconds || 0);
+
     const payload = {
       type: 'SEND_MESSAGE',
       messageType: 'text',
       text: cipherText,
       isEncrypted,
-      autoDestructSeconds: autoDestructSeconds || roomData?.autoDestructSeconds || 0,
+      autoDestructSeconds: resolvedLifespan,
     };
 
     playMessageSent();
@@ -771,6 +939,11 @@ export function useEphemeralRoom() {
       cipherImageData = imageDataUrl;
     }
 
+    const resolvedImageLifespan =
+      options.autoDestructSeconds !== undefined
+        ? Math.max(0, Math.round(options.autoDestructSeconds))
+        : (roomData?.autoDestructSeconds || 0);
+
     const payload = {
       type: 'SEND_MESSAGE',
       messageType: 'image',
@@ -778,7 +951,7 @@ export function useEphemeralRoom() {
       text: cipherCaption,
       isEncrypted,
       viewOnce: !!options.viewOnce,
-      autoDestructSeconds: options.autoDestructSeconds || roomData?.autoDestructSeconds || 0,
+      autoDestructSeconds: resolvedImageLifespan,
     };
 
     playMessageSent();
@@ -852,9 +1025,13 @@ export function useEphemeralRoom() {
     if (!roomId || !token) return;
 
     try {
-      const res = await fetch(`/api/rooms/${roomId}/end`, {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/end`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'PrivaChat',
+        },
       });
 
       const data = await parseJsonResponse(res, 'Failed to end chat');
@@ -864,7 +1041,7 @@ export function useEphemeralRoom() {
         playDestruct();
         announce('Both participants have ended the chat. Room and messages have been permanently destroyed.', 'assertive');
         isExplicitlyLeavingRef.current = true;
-        clearSession(roomId);
+        clearSession();
         setBothEndedNotice(true);
         setStatus('DESTROYED');
         setRoomData(null);
@@ -924,7 +1101,7 @@ export function useEphemeralRoom() {
   // Reset to landing page
   const resetToLanding = () => {
     isExplicitlyLeavingRef.current = true;
-    if (roomId) clearSession(roomId);
+    clearSession();
     if (wsRef.current) wsRef.current.close();
     setRoomId(null);
     setToken(null);
@@ -936,6 +1113,7 @@ export function useEphemeralRoom() {
     setKnockDeclined(false);
     setBothEndedNotice(false);
     setOtherParticipantEndedNotice(null);
+    setPushError(null);
     announce('Returned to home screen.', 'polite');
     window.history.pushState({}, '', '/');
   };
@@ -953,6 +1131,10 @@ export function useEphemeralRoom() {
     peerTyping,
     bothEndedNotice,
     otherParticipantEndedNotice,
+    pushStatus,
+    pushMode,
+    pushError,
+    enableKnockNotifications,
     createRoom,
     knock,
     openDoor,

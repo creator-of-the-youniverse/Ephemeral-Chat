@@ -14,7 +14,7 @@ import { EndChatModal } from './components/EndChatModal';
 import { DestroyedNotice } from './components/DestroyedNotice';
 import { BiometricLockModal } from './components/BiometricLockModal';
 import { AccessibilityModal } from './components/AccessibilityModal';
-import { OfflineIndicator, PWAInstallButton, usePWAInstall } from './components/PWAInstallButton';
+import { OfflineIndicator, usePWAInstall } from './components/PWAInstallButton';
 import { PWAInstallPromptBox } from './components/PWAInstallPromptBox';
 import { registerAppServiceWorker } from './lib/registerServiceWorker';
 import { isSoundEnabled, setSoundEnabled } from './lib/sound';
@@ -46,6 +46,10 @@ export default function App() {
     peerTyping,
     bothEndedNotice,
     otherParticipantEndedNotice,
+    pushStatus,
+    pushMode,
+    pushError,
+    enableKnockNotifications,
     createRoom,
     knock,
     openDoor,
@@ -356,8 +360,6 @@ export default function App() {
                 <Eye className="w-4 h-4 text-emerald-400 flex-shrink-0" aria-hidden="true" />
                 <span className="hidden sm:inline">Accessibility (Alt+A)</span>
               </button>
-
-              <PWAInstallButton />
             </div>
           </div>
         </header>
@@ -406,6 +408,10 @@ export default function App() {
             onUpdateDraftMessage={setDraftMessage}
             onOpenDoor={openDoor}
             onKeepDoorClosed={keepDoorClosed}
+            pushStatus={pushStatus}
+            pushMode={pushMode}
+            pushError={pushError}
+            onEnableKnockNotifications={enableKnockNotifications}
           />
         )}
 
@@ -491,8 +497,8 @@ export default function App() {
         onTestShakeHaptic={testShakeHaptic}
       />
 
-      {/* In-App Floating Install Prompt Box (Prompts uninstalled users) */}
-      <PWAInstallPromptBox variant="banner" />
+      {/* In-App Floating Install Prompt Pop-up (Only shown when direct install is ready) */}
+      <PWAInstallPromptBox />
 
       {/* Shake Gesture Emergency Toast */}
       {shakeToast && (

@@ -1,10 +1,10 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
+ *
  * Deferred PWA Service Worker Registration
- * Runs strictly after the initial React render and first paint are complete
- * using requestIdleCallback to prevent main-thread contention on startup.
+ * Runs strictly after the initial React render and window load are complete
+ * so it never blocks startup and cleanly registers the right SW in dev & prod.
  */
 
 import { registerSW } from 'virtual:pwa-register';
@@ -15,41 +15,52 @@ export function registerAppServiceWorker(): void {
   if (hasRegistered) return;
   hasRegistered = true;
 
-  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
-    return;
-  }
+  try {
+    if (
+      typeof window === 'undefined' ||
+      typeof navigator === 'undefined' ||
+      !('serviceWorker' in navigator) ||
+      !navigator.serviceWorker ||
+      typeof navigator.serviceWorker.register !== 'function'
+    ) {
+      return;
+    }
 
-  const runRegistration = () => {
-    if (import.meta.env.PROD) {
+    const runRegistration = () => {
       try {
-        registerSW({
-          immediate: false,
-          onNeedRefresh() {
-            console.log('PrivaChat update available.');
-          },
-          onOfflineReady() {
-            console.log('PrivaChat is ready for offline use.');
-          },
-        });
+        if (import.meta.env.PROD) {
+          registerSW({
+            immediate: true,
+            onNeedRefresh() {
+              console.log('PrivaChat update available.');
+            },
+            onOfflineReady() {
+              console.log('PrivaChat is ready for offline use.');
+            },
+            onRegisterError(err) {
+              console.warn('PWA service worker register error:', err);
+            },
+          });
+        } else {
+          // In development mode, register the clean pass-through /sw.js served by server.ts
+          // so PWA installability works without caching stale dist bundles
+          navigator.serviceWorker
+            .register('/sw.js', { scope: '/' })
+            .catch((err) => {
+              console.warn('Dev service worker registration notice:', err);
+            });
+        }
       } catch (err) {
         console.warn('PWA service worker registration notice:', err);
       }
-    } else {
-      // In development mode, unregister any stale service workers to prevent cached bundle conflicts
-      navigator.serviceWorker.getRegistrations().then((registrations) => {
-        for (const registration of registrations) {
-          registration.unregister().catch(() => {});
-        }
-      }).catch(() => {});
-    }
-  };
+    };
 
-  // Ensure registration runs when the browser's main thread is completely idle
-  if ('requestIdleCallback' in window) {
-    (window as any).requestIdleCallback(() => {
+    if (typeof document !== 'undefined' && document.readyState === 'complete') {
       runRegistration();
-    }, { timeout: 2000 });
-  } else {
-    setTimeout(runRegistration, 800);
+    } else {
+      window.addEventListener('load', runRegistration, { once: true });
+    }
+  } catch (err) {
+    console.warn('Service worker initialization skipped:', err);
   }
 }

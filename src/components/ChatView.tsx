@@ -1,9 +1,18 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Send, Timer, Shield, Info, AlertTriangle, Clock, Camera, EyeOff, Lock } from 'lucide-react';
+import { Send, Timer, Shield, Info, AlertTriangle, Clock, Camera, EyeOff, Lock, X } from 'lucide-react';
 import { RoomData, Message } from '../types';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { EphemeralImageModal } from './EphemeralImageModal';
 import { hapticTap } from '../lib/haptic';
+import { announce } from '../lib/announcer';
+
+function formatLifespan(seconds: number): string {
+  if (!seconds || seconds <= 0) return 'Off';
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  const remSecs = seconds % 60;
+  return remSecs === 0 ? `${mins}m` : `${mins}m ${remSecs}s`;
+}
 
 interface ChatViewProps {
   roomData: RoomData;
@@ -37,7 +46,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
 }) => {
   const [inputText, setInputText] = useState(initialDraftMessage);
   const [selectedTimer, setSelectedTimer] = useState<number>(roomData.autoDestructSeconds || 0);
-  const [showTimerMenu, setShowTimerMenu] = useState(false);
+  // Optional one-shot lifespan override for the next individual message (null = use session default)
+  const [nextMessageLifespan, setNextMessageLifespan] = useState<number | null>(null);
+  const [lifespanMenuAnchor, setLifespanMenuAnchor] = useState<'header' | 'composer' | null>(null);
+  const [lifespanScope, setLifespanScope] = useState<'next' | 'all'>('next');
+  const [customLifespanValue, setCustomLifespanValue] = useState<string>('10');
+  const [customLifespanUnit, setCustomLifespanUnit] = useState<'s' | 'm'>('s');
+  const [customLifespanError, setCustomLifespanError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [activeImageModal, setActiveImageModal] = useState<Message | null>(null);
@@ -46,6 +61,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const timestampTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Keep local default synced when the room-wide timer changes
+  useEffect(() => {
+    setSelectedTimer(roomData.autoDestructSeconds || 0);
+  }, [roomData.autoDestructSeconds]);
+
+  // Close lifespan popover on Escape
+  useEffect(() => {
+    if (!lifespanMenuAnchor) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLifespanMenuAnchor(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [lifespanMenuAnchor]);
 
   // Clear ephemeral timestamp timeout on unmount
   useEffect(() => {
@@ -80,6 +112,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const otherEnded = isHost ? roomData.guestEnded : roomData.hostEnded;
   const otherName = isHost ? roomData.guestName || 'Guest' : roomData.hostName;
 
+  // Effective lifespan applied to the next message sent
+  const effectiveLifespan = nextMessageLifespan !== null ? nextMessageLifespan : selectedTimer;
+  const isOneShotActive = nextMessageLifespan !== null;
+
   // Auto-resize if initialDraftMessage is present on mount
   useEffect(() => {
     if (initialDraftMessage && inputRef.current) {
@@ -88,9 +124,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [initialDraftMessage]);
 
-  // Periodic tick for self-destruct timers
+  // Periodic tick for self-destruct countdowns (250ms keeps short 5s timers snappy)
   useEffect(() => {
-    const interval = setInterval(() => setNow(Date.now()), 1000);
+    const interval = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(interval);
   }, []);
 
@@ -99,16 +135,58 @@ export const ChatView: React.FC<ChatViewProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [roomData.messages, peerTyping]);
 
+  const applyLifespanSelection = (seconds: number, scopeOverride?: 'next' | 'all') => {
+    const scope = scopeOverride || lifespanScope;
+    setCustomLifespanError(null);
+    if (scope === 'next') {
+      setNextMessageLifespan(seconds);
+      announce(
+        seconds > 0
+          ? `Next message ephemeral lifespan set to ${formatLifespan(seconds)}.`
+          : 'Next message will stay for this session.',
+        'polite'
+      );
+    } else {
+      setNextMessageLifespan(null);
+      setSelectedTimer(seconds);
+      onUpdateTimer(seconds);
+      announce(
+        seconds > 0
+          ? `Default ephemeral lifespan for all messages set to ${formatLifespan(seconds)}.`
+          : 'Default ephemeral lifespan turned off.',
+        'polite'
+      );
+    }
+    setLifespanMenuAnchor(null);
+  };
+
+  const handleApplyCustomLifespan = (e?: React.SyntheticEvent) => {
+    e?.preventDefault();
+    const numeric = parseInt(customLifespanValue.trim(), 10);
+    if (isNaN(numeric) || numeric < 1) {
+      setCustomLifespanError('Enter at least 1.');
+      return;
+    }
+    const seconds = customLifespanUnit === 'm' ? numeric * 60 : numeric;
+    if (seconds > 3600) {
+      setCustomLifespanError('Maximum lifespan is 60 minutes (3600s).');
+      return;
+    }
+    applyLifespanSelection(seconds);
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!inputText.trim() || myEnded) return;
 
     const text = inputText;
+    const lifespanForMessage = effectiveLifespan;
     setInputText('');
+    setNextMessageLifespan(null); // Reset one-shot per-message lifespan after sending
     onClearDraftMessage?.();
     onSendTyping(false);
 
-    await onSendMessage(text, selectedTimer);
+    await onSendMessage(text, lifespanForMessage);
 
     if (inputRef.current) {
       inputRef.current.style.height = 'auto';
@@ -131,13 +209,198 @@ export const ChatView: React.FC<ChatViewProps> = ({
     e.target.style.height = `${Math.min(e.target.scrollHeight, 120)}px`;
   };
 
-  const timerOptions = [
+  const lifespanPresets = [
     { label: 'Off', value: 0 },
+    { label: '5s', value: 5 },
     { label: '15s', value: 15 },
     { label: '30s', value: 30 },
     { label: '1m', value: 60 },
     { label: '5m', value: 300 },
   ];
+
+  const renderLifespanPopover = (position: 'top' | 'bottom') => (
+    <>
+      <div
+        className="fixed inset-0 z-20"
+        onClick={() => setLifespanMenuAnchor(null)}
+        aria-hidden="true"
+      />
+      <div
+        role="dialog"
+        aria-label="Configure ephemeral message lifespan"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.stopPropagation();
+            setLifespanMenuAnchor(null);
+          }
+        }}
+        className={`absolute ${
+          position === 'bottom' ? 'right-0 top-full mt-1.5' : 'left-0 bottom-full mb-2'
+        } w-64 rounded-2xl bg-zinc-900 border border-zinc-700/90 shadow-2xl z-30 p-3 text-xs space-y-3 animate-fade-in`}
+      >
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold text-zinc-200 flex items-center gap-1.5">
+            <Timer className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+            <span>Ephemeral Lifespan</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setLifespanMenuAnchor(null)}
+            className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 transition cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none"
+            aria-label="Close ephemeral lifespan settings"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Scope Selector: Next individual message vs All messages */}
+        <div
+          role="radiogroup"
+          aria-label="Lifespan scope"
+          className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-950 border border-zinc-800"
+        >
+          <button
+            type="button"
+            role="radio"
+            aria-checked={lifespanScope === 'next'}
+            onClick={() => setLifespanScope('next')}
+            className={`py-1.5 px-2 rounded-lg text-[11px] font-medium transition cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
+              lifespanScope === 'next'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold'
+                : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+            }`}
+          >
+            Next message
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={lifespanScope === 'all'}
+            onClick={() => setLifespanScope('all')}
+            className={`py-1.5 px-2 rounded-lg text-[11px] font-medium transition cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
+              lifespanScope === 'all'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold'
+                : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+            }`}
+          >
+            All messages
+          </button>
+        </div>
+
+        {/* Preset Lifespan Grid */}
+        <div className="space-y-1.5">
+          <span className="text-[10px] uppercase tracking-wider font-mono text-zinc-500 block">
+            Quick Presets
+          </span>
+          <div className="grid grid-cols-3 gap-1.5">
+            {lifespanPresets.map((opt) => {
+              const isSelected =
+                lifespanScope === 'next'
+                  ? effectiveLifespan === opt.value
+                  : selectedTimer === opt.value && nextMessageLifespan === null;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => applyLifespanSelection(opt.value)}
+                  className={`py-1.5 px-2 rounded-lg font-mono text-[11px] border transition cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
+                    isSelected
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 font-bold'
+                      : 'bg-zinc-950/70 text-zinc-300 border-zinc-800 hover:bg-zinc-800 hover:text-white'
+                  }`}
+                  aria-pressed={isSelected}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Custom Ephemeral Lifespan Input */}
+        <div className="space-y-1.5 pt-2 border-t border-zinc-800">
+          <label
+            htmlFor={`custom-lifespan-${position}`}
+            className="text-[10px] uppercase tracking-wider font-mono text-zinc-500 block"
+          >
+            Custom Lifespan
+          </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              id={`custom-lifespan-${position}`}
+              type="number"
+              min={1}
+              max={customLifespanUnit === 'm' ? 60 : 3600}
+              inputMode="numeric"
+              value={customLifespanValue}
+              onChange={(e) => {
+                setCustomLifespanValue(e.target.value);
+                setCustomLifespanError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleApplyCustomLifespan();
+                }
+              }}
+              placeholder="10"
+              aria-label="Custom lifespan amount"
+              className="w-16 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700/80 text-zinc-100 font-mono text-xs focus:outline-none focus:border-emerald-500 focus-visible:ring-2 focus-visible:ring-emerald-400"
+            />
+            <div
+              className="flex rounded-lg bg-zinc-950 border border-zinc-800 p-0.5"
+              role="group"
+              aria-label="Custom lifespan unit"
+            >
+              <button
+                type="button"
+                onClick={() => setCustomLifespanUnit('s')}
+                className={`px-2 py-1 rounded-md text-[11px] font-mono transition cursor-pointer ${
+                  customLifespanUnit === 's'
+                    ? 'bg-zinc-800 text-emerald-300 font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+                aria-pressed={customLifespanUnit === 's'}
+              >
+                sec
+              </button>
+              <button
+                type="button"
+                onClick={() => setCustomLifespanUnit('m')}
+                className={`px-2 py-1 rounded-md text-[11px] font-mono transition cursor-pointer ${
+                  customLifespanUnit === 'm'
+                    ? 'bg-zinc-800 text-emerald-300 font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+                aria-pressed={customLifespanUnit === 'm'}
+              >
+                min
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleApplyCustomLifespan()}
+              className="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-[11px] transition cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:outline-none"
+            >
+              Set
+            </button>
+          </div>
+          {customLifespanError && (
+            <p role="alert" className="text-[10px] text-rose-400">
+              {customLifespanError}
+            </p>
+          )}
+        </div>
+
+        <p className="text-[10px] text-zinc-500 leading-snug">
+          {lifespanScope === 'next'
+            ? 'Applies only to your next sent message, then automatically reverts to the room default.'
+            : 'Applies to all new messages sent in this room until changed.'}
+        </p>
+      </div>
+    </>
+  );
 
   return (
     <div className="flex-1 flex flex-col w-full max-w-3xl mx-auto h-[calc(100dvh-60px)] min-h-0 bg-zinc-950">
@@ -150,52 +413,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </span>
         </div>
 
-        {/* Auto-Destruct Timer Toggle */}
+        {/* Ephemeral Lifespan Setting Trigger */}
         <div className="relative flex-shrink-0">
           <button
-            onClick={() => setShowTimerMenu(!showTimerMenu)}
-            className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer border focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
-              selectedTimer > 0
-                ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+            type="button"
+            onClick={() => {
+              setLifespanScope('all');
+              setLifespanMenuAnchor((prev) => (prev === 'header' ? null : 'header'));
+            }}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer border focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
+              effectiveLifespan > 0
+                ? 'bg-amber-500/10 text-amber-300 border-amber-500/30 hover:bg-amber-500/20'
                 : 'bg-zinc-800/80 text-zinc-400 border-zinc-700/60 hover:text-zinc-200'
             }`}
-            aria-haspopup="menu"
-            aria-expanded={showTimerMenu}
-            aria-label={`Auto-destruct timer: ${selectedTimer > 0 ? `${selectedTimer} seconds` : 'Off'}. Press to change.`}
+            aria-haspopup="dialog"
+            aria-expanded={lifespanMenuAnchor === 'header'}
+            aria-label={`Ephemeral message lifespan: ${formatLifespan(effectiveLifespan)}${
+              isOneShotActive ? ' for next message only' : ''
+            }. Press to customize.`}
           >
             <Timer className="w-3 h-3" aria-hidden="true" />
-            <span>Destruct: {selectedTimer > 0 ? `${selectedTimer}s` : 'Off'}</span>
+            <span>
+              Lifespan: {formatLifespan(effectiveLifespan)}
+              {isOneShotActive ? ' (next)' : ''}
+            </span>
           </button>
 
-          {showTimerMenu && (
-            <div
-              role="menu"
-              aria-label="Select message auto-destruct time"
-              className="absolute right-0 top-full mt-1 w-40 rounded-xl bg-zinc-900 border border-zinc-800 shadow-xl z-20 py-1 text-xs"
-            >
-              <span className="px-3 py-1 text-[10px] text-zinc-500 uppercase font-bold tracking-wider block" aria-hidden="true">
-                Message Expiry
-              </span>
-              {timerOptions.map((opt) => (
-                <button
-                  key={opt.value}
-                  role="menuitemradio"
-                  aria-checked={selectedTimer === opt.value}
-                  onClick={() => {
-                    setSelectedTimer(opt.value);
-                    onUpdateTimer(opt.value);
-                    setShowTimerMenu(false);
-                  }}
-                  className={`w-full text-left px-3 py-1.5 hover:bg-zinc-800 text-xs transition flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
-                    selectedTimer === opt.value ? 'text-emerald-400 font-semibold' : 'text-zinc-300'
-                  }`}
-                >
-                  <span>{opt.label === 'Off' ? 'Off (keep in session)' : opt.label}</span>
-                  {selectedTimer === opt.value && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-hidden="true" />}
-                </button>
-              ))}
-            </div>
-          )}
+          {lifespanMenuAnchor === 'header' && renderLifespanPopover('bottom')}
         </div>
       </div>
 
@@ -256,6 +500,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             const remainingSeconds = msg.expiresAt
               ? Math.max(0, Math.ceil((msg.expiresAt - now) / 1000))
               : null;
+            const isDissolving = remainingSeconds !== null && remainingSeconds <= 1;
             const timeStr = new Date(msg.createdAt).toLocaleTimeString([], {
               hour: '2-digit',
               minute: '2-digit',
@@ -264,14 +509,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
               msg.messageType === 'image'
                 ? `Photo${msg.text ? `, description: ${msg.text}` : ''}${msg.viewOnce ? ', view once' : ''}`
                 : msg.text
-            }${remainingSeconds !== null ? `. Dissolves in ${remainingSeconds} seconds.` : ''}`;
+            }${remainingSeconds !== null ? `. Dissolves in ${formatLifespan(remainingSeconds)}.` : ''}`;
 
             return (
               <article
                 key={msg.id}
                 tabIndex={0}
                 aria-label={accessibleLabel}
-                className={`flex flex-col ${isMe ? 'items-end animate-message-me' : 'items-start animate-message-peer'} space-y-1 focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none rounded-2xl p-1`}
+                className={`flex flex-col ${isMe ? 'items-end animate-message-me' : 'items-start animate-message-peer'} space-y-1 focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none rounded-2xl p-1 transition-opacity duration-500 ${
+                  isDissolving ? 'opacity-50' : 'opacity-100'
+                }`}
               >
                 {/* Sender Name & Countdown badge (if active) */}
                 {(!isMe || remainingSeconds !== null) && (
@@ -282,9 +529,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       </span>
                     )}
                     {remainingSeconds !== null && (
-                      <span className="flex items-center gap-0.5 text-amber-400 font-mono text-[10px] bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">
+                      <span
+                        className={`flex items-center gap-0.5 font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                          isDissolving
+                            ? 'text-rose-300 bg-rose-500/15 border-rose-500/35 animate-pulse'
+                            : 'text-amber-400 bg-amber-500/10 border-amber-500/20'
+                        }`}
+                      >
                         <Clock className="w-2.5 h-2.5" />
-                        {remainingSeconds}s
+                        {formatLifespan(remainingSeconds)}
                       </span>
                     )}
                   </div>
@@ -396,7 +649,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <>
                         <span className="text-zinc-600" aria-hidden="true">•</span>
                         <span className="text-amber-400/90 font-sans text-[10px] bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">
-                          dissolves in {remainingSeconds}s
+                          dissolves in {formatLifespan(remainingSeconds)}
                         </span>
                       </>
                     )}
@@ -427,7 +680,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
       </div>
 
       {/* Keyboard-Aware Chat Composer */}
-      <div className="p-2 sm:p-3 border-t border-zinc-800/80 bg-zinc-950 safe-bottom">
+      <div className="p-2 sm:p-3 border-t border-zinc-800/80 bg-zinc-950 safe-bottom space-y-1.5">
+        {/* Active per-message custom lifespan indicator strip */}
+        {!myEnded && isOneShotActive && (
+          <div className="flex items-center justify-between px-2.5 py-1 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300 animate-fade-in">
+            <span className="flex items-center gap-1.5">
+              <Timer className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
+              <span>
+                {effectiveLifespan > 0
+                  ? `Next message will auto-delete after ${formatLifespan(effectiveLifespan)}`
+                  : 'Next message will stay for this session (lifespan off)'}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setNextMessageLifespan(null);
+                announce('Cleared custom per-message lifespan override.', 'polite');
+              }}
+              className="text-amber-200 hover:text-white p-0.5 rounded cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none"
+              aria-label="Clear custom lifespan for next message"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {myEnded ? (
           <div className="text-center py-2 text-xs text-zinc-500" role="status">
             You ended your side. You cannot send new messages.
@@ -446,6 +724,36 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <Camera className="w-4 h-4" aria-hidden="true" />
             </button>
 
+            {/* Per-Message Ephemeral Lifespan Button */}
+            <div className="relative flex-shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setLifespanScope('next');
+                  setLifespanMenuAnchor((prev) => (prev === 'composer' ? null : 'composer'));
+                }}
+                disabled={myEnded}
+                className={`h-10 min-w-[40px] px-2 flex items-center justify-center gap-1 rounded-2xl border transition active:scale-95 cursor-pointer disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
+                  effectiveLifespan > 0
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                }`}
+                title={`Set ephemeral lifespan for next message (Currently: ${formatLifespan(effectiveLifespan)})`}
+                aria-haspopup="dialog"
+                aria-expanded={lifespanMenuAnchor === 'composer'}
+                aria-label={`Set ephemeral lifespan for individual message. Currently ${formatLifespan(effectiveLifespan)}.`}
+              >
+                <Timer className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
+                {effectiveLifespan > 0 && (
+                  <span className="font-mono text-[10px] font-bold">
+                    {formatLifespan(effectiveLifespan)}
+                  </span>
+                )}
+              </button>
+
+              {lifespanMenuAnchor === 'composer' && renderLifespanPopover('top')}
+            </div>
+
             <div className="flex-1 relative rounded-2xl bg-zinc-900 border border-zinc-800 focus-within:border-emerald-500/80 transition shadow-inner">
               <label htmlFor="chat-message-input" className="sr-only">
                 Type your private message
@@ -457,23 +765,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 value={inputText}
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
-                placeholder="Type a private message..."
+                placeholder={
+                  effectiveLifespan > 0
+                    ? `Message vanishes in ${formatLifespan(effectiveLifespan)}...`
+                    : 'Type a private message...'
+                }
                 aria-describedby="chat-input-keyboard-hint"
-                className="w-full pl-3.5 pr-10 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 bg-transparent resize-none focus:outline-none max-h-32"
+                className="w-full px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 bg-transparent resize-none focus:outline-none max-h-32"
               />
               <span id="chat-input-keyboard-hint" className="sr-only">
                 Press Enter to send message. Press Shift plus Enter for a new line.
               </span>
-
-              {selectedTimer > 0 && (
-                <div
-                  className="absolute right-2.5 bottom-2.5 text-amber-400 text-[10px] font-mono flex items-center gap-0.5 bg-amber-500/10 px-1 rounded pointer-events-none"
-                  aria-hidden="true"
-                >
-                  <Timer className="w-2.5 h-2.5" />
-                  {selectedTimer}s
-                </div>
-              )}
             </div>
 
             <button
@@ -494,7 +796,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         isOpen={isCameraOpen}
         onClose={() => setIsCameraOpen(false)}
         onCaptureAndSend={onSendImage}
-        defaultDestructSeconds={selectedTimer > 0 ? selectedTimer : 30}
+        defaultDestructSeconds={effectiveLifespan > 0 ? effectiveLifespan : 30}
       />
 
       {/* Ephemeral Lightbox */}

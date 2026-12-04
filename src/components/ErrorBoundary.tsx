@@ -8,25 +8,28 @@ interface Props {
 interface State {
   hasError: boolean;
   errorMessage: string;
+  isResetting: boolean;
 }
 
-export class ErrorBoundary extends React.Component<Props, State> {
-  props: Props;
+export class ErrorBoundary extends Component<Props, State> {
+  declare props: Props;
+  declare setState: (state: Partial<State>) => void;
   state: State;
 
   constructor(props: Props) {
     super(props);
-    this.props = props;
     this.state = {
       hasError: false,
       errorMessage: '',
+      isResetting: false,
     };
   }
 
-  public static getDerivedStateFromError(error: Error): State {
+  public static getDerivedStateFromError(error: Error): Partial<State> {
     return {
       hasError: true,
       errorMessage: error?.message || 'An unexpected rendering error occurred.',
+      isResetting: false,
     };
   }
 
@@ -55,12 +58,43 @@ export class ErrorBoundary extends React.Component<Props, State> {
     console.warn('Unhandled promise rejection in application:', event.reason);
   };
 
-  private handleReset = () => {
+  private handleReset = async () => {
+    this.setState({ isResetting: true });
+
+    // Clear stale service workers and Cache Storage so a cached broken bundle
+    // can never trap the installed homescreen app in a reset loop.
     try {
-      window.history.pushState({}, '', '/');
-      window.location.href = '/';
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(registrations.map((reg) => reg.unregister().catch(() => false)));
+      }
     } catch {
-      window.location.reload();
+      // ignore SW cleanup errors
+    }
+
+    try {
+      if (typeof window !== 'undefined' && 'caches' in window && window.caches) {
+        const cacheKeys = await window.caches.keys();
+        await Promise.all(cacheKeys.map((key) => window.caches.delete(key).catch(() => false)));
+      }
+    } catch {
+      // ignore Cache Storage cleanup errors
+    }
+
+    try {
+      window.sessionStorage?.removeItem('pwa_boot_retries');
+    } catch {
+      // ignore
+    }
+
+    try {
+      window.location.replace(`/?r=${Date.now()}`);
+    } catch {
+      try {
+        window.location.href = '/';
+      } catch {
+        window.location.reload();
+      }
     }
   };
 
@@ -77,16 +111,22 @@ export class ErrorBoundary extends React.Component<Props, State> {
           <h1 className="text-xl sm:text-2xl font-semibold text-zinc-100 mb-2">
             PrivaChat Session Reset
           </h1>
-          <p className="text-xs sm:text-sm text-zinc-400 max-w-sm mb-6 leading-relaxed">
+          <p className="text-xs sm:text-sm text-zinc-400 max-w-sm mb-4 leading-relaxed">
             The application encountered an unexpected error. Any previous ephemeral conversation remains cryptographically cleared.
           </p>
+          {this.state.errorMessage && (
+            <p className="text-[11px] font-mono text-zinc-500 bg-zinc-900/80 border border-zinc-800 rounded-lg px-3 py-1.5 max-w-sm mb-6 break-words">
+              {this.state.errorMessage}
+            </p>
+          )}
           <button
             onClick={this.handleReset}
-            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs sm:text-sm transition cursor-pointer flex items-center gap-2 shadow-lg shadow-emerald-500/20 active:scale-95"
-            aria-label="Reload and return to PrivaChat home"
+            disabled={this.state.isResetting}
+            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-zinc-950 font-bold text-xs sm:text-sm transition cursor-pointer flex items-center gap-2 shadow-lg shadow-emerald-500/20 active:scale-95"
+            aria-label="Clear cache, reload, and return to PrivaChat home"
           >
-            <RefreshCw className="w-4 h-4" aria-hidden="true" />
-            <span>Return to PrivaChat</span>
+            <RefreshCw className={`w-4 h-4 ${this.state.isResetting ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>{this.state.isResetting ? 'Resetting...' : 'Return to PrivaChat'}</span>
           </button>
         </main>
       );

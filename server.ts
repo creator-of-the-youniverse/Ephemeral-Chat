@@ -8,7 +8,186 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import * as webpushModule from 'web-push';
+import type { PushSubscription as WebPushSubscription } from 'web-push';
 import { WebSocketServer, WebSocket } from 'ws';
+
+const webpush = (webpushModule as unknown as { default?: typeof webpushModule }).default || webpushModule;
+
+// Configure Web Push (VAPID) from env, or fall back to an ephemeral in-memory keypair
+const envVapidPublic = process.env.VAPID_PUBLIC_KEY?.trim();
+const envVapidPrivate = process.env.VAPID_PRIVATE_KEY?.trim();
+const generatedVapid = (!envVapidPublic || !envVapidPrivate) ? webpush.generateVAPIDKeys() : null;
+const VAPID_PUBLIC_KEY = envVapidPublic || generatedVapid!.publicKey;
+const VAPID_PRIVATE_KEY = envVapidPrivate || generatedVapid!.privateKey;
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT?.trim() || 'mailto:notifications@privachat.app';
+
+try {
+  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+} catch (err) {
+  console.warn('Web Push VAPID initialization warning:', err);
+}
+
+// HMAC signing secret for HttpOnly room session cookies (allows hosts to leave the app and return)
+const SESSION_COOKIE_NAME = 'privachat_session';
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+interface SignedSessionPayload {
+  roomId: string;
+  role: 'host' | 'guest';
+  token: string;
+}
+
+function signSessionCookie(payload: SignedSessionPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySessionCookie(raw: string | undefined): SignedSessionPayload | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const parts = raw.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (
+      parsed &&
+      typeof parsed.roomId === 'string' &&
+      (parsed.role === 'host' || parsed.role === 'guest') &&
+      typeof parsed.token === 'string'
+    ) {
+      return parsed as SignedSessionPayload;
+    }
+  } catch {
+    // malformed payload
+  }
+  return null;
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = req.headers.cookie;
+  const result: Record<string, string> = {};
+  if (!header) return result;
+  for (const part of header.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex === -1) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const val = part.slice(eqIndex + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function isSecureRequest(req: express.Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, payload: SignedSessionPayload) {
+  const value = encodeURIComponent(signSessionCookie(payload));
+  const maxAge = 24 * 60 * 60; // 24 hours
+  const secure = isSecureRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${value}`,
+    'HttpOnly',
+    'Path=/',
+    `Max-Age=${maxAge}`,
+    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response) {
+  const secure = isSecureRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'Path=/',
+    'Max-Age=0',
+    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function isSameOriginOrCustomHeader(req: express.Request): boolean {
+  if (req.headers['x-requested-with'] === 'PrivaChat') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  if (origin && host) {
+    try {
+      const parsedOrigin = new URL(origin);
+      return parsedOrigin.host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Strict SSRF allowlist for legitimate browser Web Push services
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'push.services.mozilla.com',
+  'push.apple.com',
+  'notify.windows.com',
+  'push.api.opera.com',
+];
+
+function isValidPushSubscription(sub: any): sub is WebPushSubscription {
+  if (!sub || typeof sub !== 'object') return false;
+  if (typeof sub.endpoint !== 'string' || sub.endpoint.length > 2048) return false;
+  if (!sub.keys || typeof sub.keys !== 'object') return false;
+  if (typeof sub.keys.p256dh !== 'string' || typeof sub.keys.auth !== 'string') return false;
+
+  const base64UrlPattern = /^[A-Za-z0-9+/_-]+=*$/;
+  if (
+    sub.keys.p256dh.length < 16 ||
+    sub.keys.p256dh.length > 256 ||
+    !base64UrlPattern.test(sub.keys.p256dh) ||
+    sub.keys.auth.length < 8 ||
+    sub.keys.auth.length > 128 ||
+    !base64UrlPattern.test(sub.keys.auth)
+  ) {
+    return false;
+  }
+
+  try {
+    const parsed = new URL(sub.endpoint);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const hostname = parsed.hostname.toLowerCase();
+    // Reject IP literals, localhost, and private/metadata domains
+    if (!hostname || hostname === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(hostname) || hostname.includes(':')) {
+      return false;
+    }
+    const isAllowed = ALLOWED_PUSH_HOST_SUFFIXES.some(
+      (suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`)
+    );
+    return isAllowed;
+  } catch {
+    return false;
+  }
+}
 
 export interface Message {
   id: string;
@@ -45,6 +224,7 @@ export interface Room {
   guestEnded: boolean;
   messages: Message[];
   autoDestructSeconds?: number;
+  hostPushSubscriptions: WebPushSubscription[];
 }
 
 interface ClientMeta {
@@ -61,11 +241,13 @@ const clients = new Map<WebSocket, ClientMeta>();
 const messageDestructTimers = new Map<string, NodeJS.Timeout>();
 
 function sanitizeRoomForRole(room: Room, role: 'host' | 'guest') {
-  // If participant ended their side, hide the other participant's messages in their view
+  // Filter out any expired messages and hide the other participant's messages if ended
+  const now = Date.now();
+  const activeMessages = room.messages.filter((m) => !m.expiresAt || m.expiresAt > now);
   const myEnded = role === 'host' ? room.hostEnded : room.guestEnded;
   const filteredMessages = myEnded
-    ? room.messages.filter((m) => m.sender === role)
-    : room.messages;
+    ? activeMessages.filter((m) => m.sender === role)
+    : activeMessages;
 
   return {
     id: room.id,
@@ -130,15 +312,97 @@ function destroyRoom(roomId: string) {
     }
   }
 
+  // Clear push subscriptions before deleting room
+  room.hostPushSubscriptions = [];
+
   // Remove room completely
   rooms.delete(roomId);
 }
 
-// Periodic cleanup of truly abandoned rooms (idle for > 12 hours)
+async function sendKnockPushNotifications(room: Room, guestName: string) {
+  if (!room.hostPushSubscriptions || room.hostPushSubscriptions.length === 0) {
+    return;
+  }
+
+  const payload = JSON.stringify({
+    type: 'GUEST_KNOCKED',
+    roomId: room.id,
+    guestName,
+    url: `/chat/${room.id}`,
+    title: 'Knock on your PrivaChat door',
+    body: `${guestName} is waiting to enter your private room. Tap to open the door.`,
+    tag: `knock-${room.id}`,
+  });
+
+  const staleEndpoints = new Set<string>();
+
+  await Promise.all(
+    room.hostPushSubscriptions.map(async (sub) => {
+      try {
+        await webpush.sendNotification(sub, payload, { TTL: 300, urgency: 'high' });
+      } catch (err: any) {
+        const statusCode = err?.statusCode;
+        if (statusCode === 404 || statusCode === 410) {
+          staleEndpoints.add(sub.endpoint);
+        } else {
+          console.warn('Web Push delivery notice:', statusCode || err?.message || 'unknown error');
+        }
+      }
+    })
+  );
+
+  if (staleEndpoints.size > 0) {
+    room.hostPushSubscriptions = room.hostPushSubscriptions.filter(
+      (sub) => !staleEndpoints.has(sub.endpoint)
+    );
+  }
+}
+
+function getAuthenticatedRoleAndToken(
+  req: express.Request,
+  room: Room,
+  requireCsrfIfCookie = false
+): { role: 'host' | 'guest'; token: string; viaCookie: boolean } | null {
+  const authHeader = req.headers.authorization;
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (bearerToken) {
+    if (bearerToken === room.hostToken) {
+      return { role: 'host', token: room.hostToken, viaCookie: false };
+    }
+    if (room.guestToken && bearerToken === room.guestToken) {
+      return { role: 'guest', token: room.guestToken, viaCookie: false };
+    }
+  }
+
+  const cookies = parseCookies(req);
+  const session = verifySessionCookie(cookies[SESSION_COOKIE_NAME]);
+  if (!session || session.roomId !== room.id) {
+    return null;
+  }
+
+  if (requireCsrfIfCookie && !isSameOriginOrCustomHeader(req)) {
+    return null;
+  }
+
+  if (session.role === 'host' && session.token === room.hostToken) {
+    return { role: 'host', token: room.hostToken, viaCookie: true };
+  }
+  if (session.role === 'guest' && room.guestToken && session.token === room.guestToken) {
+    return { role: 'guest', token: room.guestToken, viaCookie: true };
+  }
+
+  return null;
+}
+
+// Periodic cleanup of truly abandoned rooms:
+// Keep waiting/knocked rooms open for 24 hours so hosts can send an invite and leave the app safely
 setInterval(() => {
   const now = Date.now();
   for (const [roomId, room] of rooms.entries()) {
-    const isAbandoned = !room.hostConnected && !room.guestConnected && (now - room.lastActivity > 12 * 60 * 60 * 1000);
+    const isWaiting = room.status === 'WAITING_FOR_GUEST' || room.status === 'GUEST_KNOCKED';
+    const maxIdleMs = isWaiting ? 24 * 60 * 60 * 1000 : 12 * 60 * 60 * 1000;
+    const isAbandoned = !room.hostConnected && !room.guestConnected && (now - room.lastActivity > maxIdleMs);
     if (isAbandoned) {
       destroyRoom(roomId);
     }
@@ -154,12 +418,59 @@ async function startServer() {
   const envPort = process.env.PORT && process.env.PORT !== '8080' ? Number(process.env.PORT) : null;
   const PORT = cliPort || envPort || Number(process.env.APP_PORT) || 3000;
 
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '20mb' }));
   app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
   // Health check
   app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', activeRooms: rooms.size });
+  });
+
+  // Expose VAPID public key so host browsers can subscribe to background doorbell notifications
+  app.get('/api/push/vapid-public-key', (req, res) => {
+    res.json({ publicKey: VAPID_PUBLIC_KEY });
+  });
+
+  // Restore active host/guest room from signed HttpOnly session cookie (when reopening PWA at /)
+  app.get('/api/rooms/active', (req, res) => {
+    const cookies = parseCookies(req);
+    const session = verifySessionCookie(cookies[SESSION_COOKIE_NAME]);
+    if (!session) {
+      return res.json({ active: false });
+    }
+
+    const room = rooms.get(session.roomId);
+    if (!room || room.status === 'DESTROYED' || (room.hostEnded && room.guestEnded)) {
+      clearSessionCookie(req, res);
+      return res.json({ active: false });
+    }
+
+    const isValidHost = session.role === 'host' && session.token === room.hostToken;
+    const isValidGuest = session.role === 'guest' && room.guestToken && session.token === room.guestToken;
+
+    if (!isValidHost && !isValidGuest) {
+      clearSessionCookie(req, res);
+      return res.json({ active: false });
+    }
+
+    room.lastActivity = Date.now();
+    return res.json({
+      active: true,
+      roomId: room.id,
+      role: session.role,
+      token: session.token,
+      room: sanitizeRoomForRole(room, session.role),
+    });
+  });
+
+  // Explicitly clear room session cookie when returning to landing screen
+  app.post('/api/rooms/clear-session', (req, res) => {
+    if (!isSameOriginOrCustomHeader(req)) {
+      return res.status(403).json({ error: 'Invalid request origin.' });
+    }
+    clearSessionCookie(req, res);
+    return res.json({ cleared: true });
   });
 
   // Create ephemeral room (User 1)
@@ -188,9 +499,13 @@ async function startServer() {
       guestEnded: false,
       messages: [],
       autoDestructSeconds: 0,
+      hostPushSubscriptions: [],
     };
 
     rooms.set(roomId, newRoom);
+
+    // Persist host room session in a signed HttpOnly cookie so host can leave the app & return via notification
+    setSessionCookie(req, res, { roomId, role: 'host', token: hostToken });
 
     return res.status(201).json({
       roomId,
@@ -199,7 +514,7 @@ async function startServer() {
     });
   });
 
-  // Get room info (handles public check for invitation or authenticated sync)
+  // Get room info (handles public check for invitation or authenticated sync via Bearer or HttpOnly cookie)
   app.get('/api/rooms/:roomId', (req, res) => {
     const { roomId } = req.params;
     const room = rooms.get(roomId);
@@ -208,16 +523,15 @@ async function startServer() {
       return res.status(200).json({ exists: false, error: 'This private room no longer exists.' });
     }
 
-    const authHeader = req.headers.authorization;
-    const token = authHeader?.replace('Bearer ', '');
-
-    if (token) {
-      if (token === room.hostToken) {
-        return res.json({ exists: true, room: sanitizeRoomForRole(room, 'host') });
-      }
-      if (token === room.guestToken) {
-        return res.json({ exists: true, room: sanitizeRoomForRole(room, 'guest') });
-      }
+    const auth = getAuthenticatedRoleAndToken(req, room, false);
+    if (auth) {
+      room.lastActivity = Date.now();
+      return res.json({
+        exists: true,
+        role: auth.role,
+        ...(auth.viaCookie ? { token: auth.token } : {}),
+        room: sanitizeRoomForRole(room, auth.role),
+      });
     }
 
     // Public info for someone arriving at the waiting room link
@@ -230,6 +544,68 @@ async function startServer() {
       guestEnded: room.guestEnded,
       hostEnded: room.hostEnded,
     });
+  });
+
+  // Register host Web Push subscription for background knock alerts
+  app.post('/api/rooms/:roomId/push-subscribe', (req, res) => {
+    const { roomId } = req.params;
+    const room = rooms.get(roomId);
+    if (!room) {
+      return res.status(404).json({ error: 'Room not found.' });
+    }
+
+    const auth = getAuthenticatedRoleAndToken(req, room, true);
+    if (!auth || auth.role !== 'host') {
+      return res.status(403).json({ error: 'Unauthorized: Only the host can subscribe to doorbell alerts.' });
+    }
+
+    const { subscription } = req.body || {};
+    if (!isValidPushSubscription(subscription)) {
+      return res.status(400).json({ error: 'Invalid or unsupported push subscription endpoint.' });
+    }
+
+    const cleanSub: WebPushSubscription = {
+      endpoint: subscription.endpoint,
+      keys: {
+        p256dh: subscription.keys.p256dh,
+        auth: subscription.keys.auth,
+      },
+    };
+
+    // Deduplicate by endpoint and cap at 5 devices per room
+    room.hostPushSubscriptions = room.hostPushSubscriptions.filter(
+      (existing) => existing.endpoint !== cleanSub.endpoint
+    );
+    room.hostPushSubscriptions.push(cleanSub);
+    if (room.hostPushSubscriptions.length > 5) {
+      room.hostPushSubscriptions = room.hostPushSubscriptions.slice(-5);
+    }
+    room.lastActivity = Date.now();
+
+    return res.json({ subscribed: true, count: room.hostPushSubscriptions.length });
+  });
+
+  // Unsubscribe host Web Push endpoint
+  app.delete('/api/rooms/:roomId/push-subscribe', (req, res) => {
+    const { roomId } = req.params;
+    const room = rooms.get(roomId);
+    if (!room) {
+      return res.status(404).json({ error: 'Room not found.' });
+    }
+
+    const auth = getAuthenticatedRoleAndToken(req, room, true);
+    if (!auth || auth.role !== 'host') {
+      return res.status(403).json({ error: 'Unauthorized.' });
+    }
+
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : null;
+    if (endpoint) {
+      room.hostPushSubscriptions = room.hostPushSubscriptions.filter((s) => s.endpoint !== endpoint);
+    } else {
+      room.hostPushSubscriptions = [];
+    }
+
+    return res.json({ subscribed: false, count: room.hostPushSubscriptions.length });
   });
 
   // Guest arrives at waiting room and knocks on the door
@@ -268,6 +644,12 @@ async function startServer() {
       type: 'GUEST_KNOCKED',
       guestName: trimmedGuestName,
     });
+
+    // Also deliver background Web Push notification so the host can click straight into the room
+    sendKnockPushNotifications(room, trimmedGuestName).catch(() => {});
+
+    // Persist guest session in signed HttpOnly cookie
+    setSessionCookie(req, res, { roomId, role: 'guest', token: guestToken });
 
     return res.json({
       guestToken,
@@ -371,7 +753,11 @@ async function startServer() {
       }
     }
 
-    const ttl = Number(autoDestructSeconds) || room.autoDestructSeconds || 0;
+    const rawTtl =
+      autoDestructSeconds !== undefined && autoDestructSeconds !== null
+        ? Number(autoDestructSeconds)
+        : (room.autoDestructSeconds || 0);
+    const ttl = Number.isFinite(rawTtl) ? Math.min(86400, Math.max(0, Math.round(rawTtl))) : 0;
     const now = Date.now();
     const msgId = crypto.randomUUID();
 
@@ -496,12 +882,15 @@ async function startServer() {
 
     room.lastActivity = Date.now();
 
-    // Check if BOTH participants have ended
-    if (room.hostEnded && room.guestEnded) {
+    // Destroy immediately if both participants have ended, or if host ends before any guest has joined
+    if ((room.hostEnded && room.guestEnded) || (room.hostEnded && !room.guestToken)) {
       destroyRoom(roomId);
+      clearSessionCookie(req, res);
       return res.json({
         destroyed: true,
-        message: 'Both participants have ended the chat. Room and messages have been permanently destroyed.',
+        message: !room.guestToken
+          ? 'Waiting room closed and permanently cleared.'
+          : 'Both participants have ended the chat. Room and messages have been permanently destroyed.',
       });
     }
 
@@ -667,7 +1056,11 @@ async function startServer() {
           if (messageType === 'image' && !imageData) return;
           if (messageType === 'text' && !text) return;
 
-          const ttl = Number(data.autoDestructSeconds) || currentRoom.autoDestructSeconds || 0;
+          const rawTtl =
+            data.autoDestructSeconds !== undefined && data.autoDestructSeconds !== null
+              ? Number(data.autoDestructSeconds)
+              : (currentRoom.autoDestructSeconds || 0);
+          const ttl = Number.isFinite(rawTtl) ? Math.min(86400, Math.max(0, Math.round(rawTtl))) : 0;
           const now = Date.now();
           const msgId = crypto.randomUUID();
 
@@ -789,16 +1182,44 @@ async function startServer() {
   const distPath = path.resolve(process.cwd(), 'dist');
   const indexHtmlPath = path.join(distPath, 'index.html');
 
+  // Serve Service Worker push & notificationclick helper script (used in both dev and prod)
+  app.get('/sw-push.js', (req, res) => {
+    const prodPushPath = path.join(distPath, 'sw-push.js');
+    const devPushPath = path.resolve(process.cwd(), 'public', 'sw-push.js');
+    const targetPath = isProduction && fs.existsSync(prodPushPath) ? prodPushPath : devPushPath;
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    if (fs.existsSync(targetPath)) {
+      return res.sendFile(targetPath);
+    }
+    res.status(404).type('text/plain').send('Push service worker script not found');
+  });
+
   // Dynamically serve service worker and workbox scripts
   app.get('/sw.js', (req, res) => {
     const swPath = path.join(distPath, 'sw.js');
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    if (fs.existsSync(swPath)) {
+    if (isProduction && fs.existsSync(swPath)) {
       return res.sendFile(swPath);
     }
-    // Return lightweight no-op service worker in dev if dist hasn't been built yet
-    res.send('// PrivaChat development service worker\nself.addEventListener("install", () => self.skipWaiting());\nself.addEventListener("activate", () => self.clients.claim());');
+    // In development mode, serve a clean pass-through service worker that handles push notifications
+    // and clears stale precaches so the Vite dev server is never blocked by old dist/index.html entries
+    res.send(
+      `// PrivaChat development service worker
+importScripts('/sw-push.js');
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+`
+    );
   });
 
   app.get('/workbox-*.js', (req, res) => {
@@ -824,11 +1245,12 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     if (fs.existsSync(indexHtmlPath)) {
-      app.use(express.static(distPath));
+      app.use(express.static(distPath, { index: false }));
       app.get('*', (req, res, next) => {
         if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
           return next();
         }
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.sendFile(indexHtmlPath);
       });
     } else {
